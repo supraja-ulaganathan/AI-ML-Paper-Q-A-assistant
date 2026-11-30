@@ -13,16 +13,17 @@ from google.genai import types
 
 from search import search
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("google_genai").setLevel(logging.ERROR)
+logger = logging.getLogger("paper_qa")      # our own messages show up in Render's Logs tab
 load_dotenv(Path(__file__).parent / ".env")
 
-VERBOSE = False        # set True to see progress and error messages when debugging
+VERBOSE = False        # set True to see progress messages when debugging
 SHOW_SOURCES = True    # set False to print the answer only
 MIN_SCORE = 0.35
 NOT_FOUND = "I could not find this in the provided papers."
-RETRYABLE = ("503", "504", "429", "UNAVAILABLE", "DEADLINE", "RESOURCE_EXHAUSTED")
 
-# The one that worked is first. If a name stops working, replace it with a current one from AI Studio.
+# If a name stops working, replace it with a current one (list them with client.models.list()).
 MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.8-flash"]
 
 client = genai.Client(
@@ -46,6 +47,13 @@ Question: {question}
 
 Answer:"""
 
+# Messages shown to the user for each kind of failure (details go to the logs only)
+FAILURE_MESSAGES = {
+    "quota": "The demo's AI usage limit has been reached. Please try again later.",
+    "busy": "The AI service is busy right now. Please try again in a few minutes.",
+}
+DEFAULT_FAILURE = "The AI service is temporarily unavailable. Please try again later."
+
 
 def log(msg):
     if VERBOSE:
@@ -61,19 +69,52 @@ def get_text(resp):
         return (resp.text or "").strip()
 
 
-def llm_text(prompt):
-    """Plain LLM call with model fallback. Returns text, or None if every model failed."""
+def classify(msg):
+    """Turn an error message into a simple category."""
+    if any(c in msg for c in ("429", "RESOURCE_EXHAUSTED")):
+        return "quota"        # rate limit or daily quota used up
+    if any(c in msg for c in ("401", "403", "API_KEY", "PERMISSION_DENIED", "UNAUTHENTICATED")):
+        return "key"          # missing, invalid or disabled API key
+    if any(c in msg for c in ("404", "NOT_FOUND")):
+        return "model"        # model name does not exist (any more)
+    if any(c in msg for c in ("503", "504", "UNAVAILABLE", "DEADLINE")):
+        return "busy"         # service overloaded or timed out
+    return "other"
+
+
+def call_llm(prompt):
+    """Call the LLM with model fallback.
+
+    Returns (text, None) on success, or (None, error_kind) if every model failed.
+    The real error is always written to the logs.
+    """
+    last_kind = "other"
     for model_name in MODELS:
         for attempt in range(2):
             try:
-                text = get_text(client.models.generate_content(model=model_name, contents=prompt))
+                resp = client.models.generate_content(model=model_name, contents=prompt)
+                text = get_text(resp)
                 if text:
-                    return text
+                    log(f"(answered by {model_name})")
+                    return text, None
+                logger.warning("Empty reply from model=%s attempt=%d", model_name, attempt + 1)
             except Exception as e:
-                if not any(c in str(e) for c in RETRYABLE):
-                    break
+                msg = str(e)
+                last_kind = classify(msg)
+                logger.warning(
+                    "LLM call failed model=%s attempt=%d kind=%s: %s",
+                    model_name, attempt + 1, last_kind, msg[:300],
+                )
+                if last_kind not in ("quota", "busy"):
+                    break      # retrying will not help (bad key, wrong model name...): next model
                 time.sleep(4 * (attempt + 1))
-    return None
+    logger.error("All models failed. Last error kind: %s", last_kind)
+    return None, last_kind
+
+
+def llm_text(prompt):
+    """Plain LLM call used by nlp_tools.py. Returns text, or None if every model failed."""
+    return call_llm(prompt)[0]
 
 
 def answer(question, k=8):
@@ -89,24 +130,22 @@ def answer(question, k=8):
     prompt = PROMPT.format(not_found=NOT_FOUND, context=context, question=question)
 
     log(f"Found {len(hits)} passages. Calling the LLM...")
-    for model_name in MODELS:
-        for attempt in range(2):
-            try:
-                resp = client.models.generate_content(model=model_name, contents=prompt)
-                text = get_text(resp)
-                if not text:
-                    continue                          # empty reply: retry or try the next model
-                if text.startswith(NOT_FOUND[:30]):   # refusal: show no sources
-                    return {"answer": NOT_FOUND, "sources": []}
-                log(f"(answered by {model_name})")
-                return {"answer": text, "sources": hits}
-            except Exception as e:
-                msg = str(e)
-                log(f"[{model_name}] try {attempt + 1}/2 failed: {msg[:110]}")
-                if not any(c in msg for c in RETRYABLE):
-                    break
-                time.sleep(4 * (attempt + 1))
-    return {"answer": "The LLM service is busy right now. Please try again in a few minutes.", "sources": hits}
+    text, err = call_llm(prompt)
+
+    if text is None:
+        # LLM failed: still show the most relevant passages so the app stays useful
+        note = FAILURE_MESSAGES.get(err, DEFAULT_FAILURE)
+        passages = "\n\n".join(
+            f'[{i}] {h["text"][:350]}...' for i, h in enumerate(hits[:3], 1)
+        )
+        return {
+            "answer": f"{note}\n\nMost relevant passages from the papers:\n\n{passages}",
+            "sources": hits,
+        }
+
+    if text.startswith(NOT_FOUND[:30]):   # refusal: show no sources
+        return {"answer": NOT_FOUND, "sources": []}
+    return {"answer": text, "sources": hits}
 
 
 if __name__ == "__main__":
